@@ -139,7 +139,7 @@ The `gardenlet` no longer writes `Seed.spec` at startup (its startup step is red
 - With self-registration gone, the `AllowlistSeedReferences` mitigation becomes unnecessary and can be retired.
 
 Because self-upgrades are jittered (§2), an old `gardenlet` can keep running for a while after a new `seedTemplate` is committed.
-To prevent it from reconciling a spec written for a newer version, spec application is gated by an **update handshake** between the gardenlet and the controller — see [Design Details](#design-details).
+To prevent it from reconciling a spec written for a newer deployment (version or config), spec application is gated by an **update handshake** between the gardenlet and the controller — see [Design Details](#design-details).
 
 > [!IMPORTANT]
 > There is **no precedent** for a central controller authoring the `Seed` desired state — today every path (operator-deployed, self-upgrade, `ManagedSeed`) ends with the `gardenlet` self-registering its own `Seed`.
@@ -210,36 +210,23 @@ This generalizes beyond `Seed`: it is the mechanism tracked by [issue #15992](ht
 ### The update handshake
 
 Today, the `gardenlet` writes its own `Seed.spec` and then reconciles it, so it always reconciles a spec compatible with its own code.
-Moving spec ownership to the central controller breaks that coupling: an operator may bump the `gardenlet`'s chart and a `seedTemplate` field together, the controller would apply the new spec immediately, but the old `gardenlet` keeps running until its (jittered, possibly hours-long) self-upgrade — and would reconcile a spec written for its successor.
-Today's invariant to preserve: **a `gardenlet` only ever reconciles a `Seed.spec` applied for its own running version.**
+Moving spec ownership to the central controller breaks that coupling: an operator may bump `Gardenlet.spec` (chart/image *and* `config`) together with a `seedTemplate` field, the controller would apply the new spec immediately, but the old `gardenlet` keeps running until its (jittered, possibly hours-long) self-upgrade — and would reconcile a spec written for its successor.
+Invariant to preserve: **a `gardenlet` only ever reconciles a `Seed.spec` applied for its own running deployment — version *and* config.**
+`config` matters as much as the image: e.g. adding an `exposureClassHandler` to `.spec.config` and a matching label to `seedTemplate` — the label must only land once the `gardenlet` runs the config that knows the handler, which requires a restart.
 
-A handshake via annotations on the `Seed` enforces this.
-The version token is the **chart OCI ref** — the fully-qualified `.deployment.helm.ociRepository` (via its `GetURL()`, which collapses `ref` / `repository`+`digest` / `repository`+`tag` into one canonical string), *not* the container image.
-This matters: `.deployment.image.{tag,ref}` are optional and the effective `gardenlet` image may be the chart's default, which the controller could only learn by pulling and rendering the chart — not its job.
-The chart ref, by contrast, is a plain field the controller already has on the spec, so the comparison stays a pure string equality with nothing to render.
-Keying on the chart ref also covers chart-only changes (same image, different chart) that an image comparison would miss — and since any such change still restarts the `gardenlet`, gating on it is strictly more correct.
+Because both chart/image and `config` live under `.spec`, any such change bumps `Gardenlet.metadata.generation`.
+So the handshake is the standard `observedGeneration` pattern, no `Seed` annotations:
 
-The running `gardenlet` must know the chart ref it was deployed from in order to report it.
-Today the chart ref reaches it via the `gardenlet-selfupgrade-config` `ConfigMap` (rendered by the deploying chart, read once at startup), but §2 removes that indirection.
-Its replacement reuses the deployer: `gardenletdeployer` already resolves the chart ref into `.deployment.helm.ociRepository`, so it stamps that same ref onto the `gardenlet` pod as an environment variable — the ref is never passed twice (how exactly the env var is wired is an implementation detail).
-The reported ref must reflect what the pod is *actually running* (frozen at deploy time), not be re-read from the live spec — otherwise the handshake would compare the spec against itself and never gate anything.
-On startup, instead of running `registerSeed`, the `gardenlet` sets the `seed.gardener.cloud/ready-for-update: "<current-chart-ref>"` annotation on its `Seed` (where `<current-chart-ref>` is that env var), and **waits — it does not start its controllers until that annotation is removed.**
+- A running `gardenlet` pod is pinned to the image and `config` it was rolled out with: the image is fixed in its pod template, and the `config` is mounted from an immutable, content-hashed `ConfigMap` referenced by that same pod template. A restart re-runs the *same* pod template, so it re-mounts the *same* `config` and re-pulls the *same* image — the running deployment is stable across restarts, independent of any newer `Gardenlet.spec`.
+- The `gardenlet` has no inherent knowledge of the `metadata.generation` that produced its pod — generation is not otherwise part of the deployment. So the self-upgrade reconciler stamps it in: when it renders the chart for generation `N`, it injects `N` (e.g. as an environment variable on the container) into the pod template, alongside the image and `config`. Because the whole pod template rolls out atomically and freezes into that `ReplicaSet`, the running `gardenlet` reads `N` back at startup and reports it in `Gardenlet.status.observedGeneration` — "this is the generation I am actually running", regardless of whether the change was to the image, the `config`, or both.
+- The controller applies `seedTemplate` to `Seed.spec` only when `status.observedGeneration == metadata.generation`; otherwise it holds the change until the `gardenlet` has self-upgraded, restarted, and caught up.
 
-Two annotations are involved: `seed.gardener.cloud/ready-for-update` (transient, set by the `gardenlet` on startup, carrying its running chart ref) and `seed.gardener.cloud/applied-chart` (persistent, maintained by the controller, recording the chart ref the current `Seed.spec` was applied for).
+> [!IMPORTANT]
+> This changes today's semantics. The self-upgrade reconciler currently sets `observedGeneration = metadata.generation` at the *start* of each reconcile, i.e. on mere observation, before the chart is (re-)applied. A running `gardenlet` would then advance `observedGeneration` to a spec it has not yet restarted onto, and the gate would be a no-op. Instead, `observedGeneration` must reflect the generation stamped into the running pod template, so it only advances once the new pod is actually running — and, crucially, it does *not* advance if a new `ReplicaSet` is created but its rollout is stuck (e.g. an unschedulable or crash-looping pod), because the old pod keeps running the old generation even across restarts.
 
-The central controller reacts to `ready-for-update` by comparing the desired chart ref (`Gardenlet.spec.deployment.helm.ociRepository`) against the annotation's value (the running chart ref):
-
-- **Match** → the running `gardenlet` is on the desired version: apply the pending `seedTemplate` to `Seed.spec` (if any), set `applied-chart` to that ref, and remove `ready-for-update`. The `gardenlet` then starts its controllers.
-- **Mismatch** → the `gardenlet` is still on the old version: just remove the `ready-for-update` annotation to allow `gardenlet` to start, but don't change `Seed.spec`. The `gardenlet` self-upgrades eventually, restarts on the new chart, and re-runs the handshake.
-
-Because every chart change restarts the `gardenlet` and thus triggers a fresh handshake, `applied-chart` always tracks the running `gardenlet`'s chart ref once a handshake has completed.
-
-**Spec-only changes** (no chart bump) skip the handshake: the `gardenlet` is already running and does not restart, so it never sets `ready-for-update`.
-The controller instead compares the desired chart ref (`Gardenlet.spec.deployment.helm.ociRepository`) against `applied-chart`:
-- Equal → the running `gardenlet` is already on the desired version, so the new `seedTemplate` is applied to `Seed.spec` directly; the running `gardenlet` picks it up from the `Seed` it watches.
-- Not equal → a chart bump is still pending (the old `gardenlet` has not self-upgraded yet); the controller holds the spec change until the next handshake applies chart and spec together.
-
-The protocol is idempotent: the annotation value is a function of the current state, so crashes on either side, repeated reconciles, and rapid successive updates all converge — the latest spec is applied once the `gardenlet` reports the desired chart ref.
+This covers config and chart/image uniformly and keeps the state on `Gardenlet.status`, which the `gardenlet` already owns.
+It is idempotent: `observedGeneration` is a function of the running deployment, so crashes, repeated reconciles, and rapid successive updates all converge once a pod stamped with the current generation is actually running.
+It is deliberately conservative: a `seedTemplate`-only edit also bumps `metadata.generation`, so it too waits for the next (jittered) self-upgrade restart rather than applying at once — acceptable, as such edits are rare and not latency-critical, and it avoids tracking per-field applied state.
 
 ### Jitter
 
@@ -263,7 +250,7 @@ The goal is to minimize user impact — e.g. auto-creating `Gardenlet` resources
 
 ## Risks and Mitigations
 
-- **Central controller as a new failure domain.** It gates both `Seed` creation and every subsequent update — a `gardenlet` blocks on the [update handshake](#the-update-handshake) until the controller gives its "go", so an unavailable controller stalls startups and spec rollouts. Mitigate by keeping its logic minimal (spec copy from `seedTemplate`) and idempotent, surfacing failures on the `Gardenlet` status, and ensuring the handshake fails safe (the `gardenlet` keeps running its last-known-good spec rather than being blocked indefinitely).
+- **Central controller as a new failure domain.** It gates `Seed` creation and every `seedTemplate` rollout — an unavailable controller stalls them. The `gardenlet` itself does *not* block: it runs its last-known-good `Seed.spec` and reports `observedGeneration`; only the propagation of a *new* `seedTemplate` waits. Mitigate by keeping the controller's logic minimal (spec copy from `seedTemplate`) and idempotent, and surfacing failures on the `Gardenlet` status.
 - **Migration races** between the converter, the parent `gardenlet`, and the new `Seed` desired-state owner. Mitigate with a phased, feature-gated rollout, converting resources before disabling the `gardenlet`'s self-registration of `Seed.spec`.
 
 ## Alternatives
