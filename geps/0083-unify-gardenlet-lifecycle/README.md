@@ -87,7 +87,7 @@ spec:
 It is set in two cases, replacing today's two implicit conventions:
 
 - **Managed seed** → `shootRef` set *and* a `Seed` is registered. The *parent* `gardenlet` (responsible for the shoot's seed) performs the **initial** deployment of the child `gardenlet` into the shoot cluster via the existing `gardenletdeployer` actuator, then stops — mirroring what `gardener-operator` already does for unmanaged seeds. Subsequent upgrades are self-upgrades. (Today: the separate `ManagedSeed` API.)
-- **Self-hosted shoot** → `shootRef` set and *no* `Seed` is registered (`seedTemplate` is `nil`). (Today: encoded in a `self-hosted-shoot-` prefix on the `Gardenlet` name, matched via `IsResponsibleForSelfHostedShoot`.) `shootRef` replaces that name-prefix hack with an explicit reference.
+- **Self-hosted shoot** → `shootRef` set and *no* `Seed` is registered (`seedTemplate` is `nil`). (Today: matched via a `self-hosted-shoot-` name prefix in `IsResponsibleForSelfHostedShoot`.) `shootRef`/`seedTemplate` now carry the semantics, so no code parses the name. The prefix is still required for shoot `gardenlet`s: seed `gardenlet`s rely on name == `Seed`/`Shoot` name (~24 call sites), and promotion needs a seed *and* a shoot `Gardenlet` for the same `Shoot`, so the shoot one must differ. Validation enforces it — `self-hosted-shoot-<shoot-name>` when `seedTemplate` is `nil`, forbidden otherwise.
 - **Unmanaged seed** → `shootRef` absent; a `Seed` is registered. Unchanged.
 
 The admission restriction that currently rejects `Gardenlet` resources for managed seeds is lifted for the `shootRef` case.
