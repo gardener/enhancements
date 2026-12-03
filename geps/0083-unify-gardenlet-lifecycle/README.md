@@ -236,8 +236,23 @@ Newly created resources reconcile immediately (no jitter on first deployment), a
 
 ### Migration
 
-The concrete migration steps are determined during implementation.
-The goal is to minimize user impact — e.g. auto-creating `Gardenlet` resources for existing `ManagedSeed`s — but users will still need to adapt their workflows to the `Gardenlet` API before the `ManagedSeed` API is removed.
+Nothing is auto-created or auto-converted: hands-off conversion across the many deployment setups is where the traps hide.
+Instead, migration is a conscious, per-seed operator task, gated by a feature-gate annotation on each `Gardenlet` (e.g. `alpha.featuregates.shoot.gardener.cloud/seed-ownership`) that opts that one seed into central ownership.
+Per-`Gardenlet` granularity lets an operator migrate and observe one seed at a time rather than flipping a whole landscape at once.
+
+**Phase 1 — deprecate and introduce (opt-in).**
+Deprecate the `ManagedSeed{Set}` API and `seedConfig` in `GardenletConfiguration`.
+Add the central `Seed`-ownership controller to `gardener-controller-manager`, active only for `Gardenlet`s carrying the opt-in annotation.
+When active for a seed, the controller **adopts the existing `Seed`** (authored by the running `gardenlet`) rather than creating one, and the `gardenlet` stops honoring `seedConfig` — the two switch together, so the two never both author `Seed.spec`.
+
+**Phase 2 — migrate (per seed, human-driven).**
+For a **managed seed**: delete the `ManagedSeed` *without* triggering teardown — removing its finalizer makes the parent `gardenlet`'s controller skip the delete flow entirely (it already no-ops on a missing finalizer), leaving the child `gardenlet`, its `Seed`, and the `garden` namespace running untouched.
+Then create a `Gardenlet` with `shootRef` + `seedTemplate` and the opt-in annotation to adopt the running `gardenlet`; self-upgrade takes over.
+For an **unmanaged seed**: set the opt-in annotation and stop setting `seedConfig`.
+From the operator's view this is close to today's experience — child-`gardenlet` self-upgrades simply start working.
+
+**Phase 3 — remove.**
+After some releases, maybe 3-6: remove the `ManagedSeed{Set}` API, make central ownership the default (drop the opt-in annotation), and remove `seedConfig` from the API together with the `gardenlet`'s self-registration/startup `registerSeed` logic.
 
 ## Drawbacks
 
