@@ -194,28 +194,36 @@ This generalizes beyond `Seed`: it is the mechanism tracked by [issue #15992](ht
 ### The update handshake
 
 Today, the `gardenlet` writes its own `Seed.spec` and then reconciles it, so it always reconciles a spec compatible with its own code.
-Moving spec ownership to the central controller breaks that coupling: an operator may bump the `gardenlet` image and a `seedTemplate` field together, the controller would apply the new spec immediately, but the old `gardenlet` keeps running until its (jittered, possibly hours-long) self-upgrade — and would reconcile a spec written for its successor.
+Moving spec ownership to the central controller breaks that coupling: an operator may bump the `gardenlet`'s chart and a `seedTemplate` field together, the controller would apply the new spec immediately, but the old `gardenlet` keeps running until its (jittered, possibly hours-long) self-upgrade — and would reconcile a spec written for its successor.
 Today's invariant to preserve: **a `gardenlet` only ever reconciles a `Seed.spec` applied for its own running version.**
 
 A handshake via annotations on the `Seed` enforces this.
-The `gardenlet` knows its own image — the image reference (repository plus tag/digest) of its own running deployment, injected as an env var at deployment time via its Helm chart.
-On startup, instead of running `registerSeed`, it sets `seed.gardener.cloud/ready-for-update: "<current-image>"` annotation on its `Seed` (where `<current-image>` is that running image reference), and **waits — it does not start its controllers until that annotation is removed.**
+The version token is the **chart OCI ref** — the fully-qualified `.deployment.helm.ociRepository` (via its `GetURL()`, which collapses `ref` / `repository`+`digest` / `repository`+`tag` into one canonical string), *not* the container image.
+This matters: `.deployment.image.{tag,ref}` are optional and the effective `gardenlet` image may be the chart's default, which the controller could only learn by pulling and rendering the chart — not its job.
+The chart ref, by contrast, is a plain field the controller already has on the spec, so the comparison stays a pure string equality with nothing to render.
+Keying on the chart ref also covers chart-only changes (same image, different chart) that an image comparison would miss — and since any such change still restarts the `gardenlet`, gating on it is strictly more correct.
 
-Two annotations are involved: `seed.gardener.cloud/ready-for-update` (transient, set by the `gardenlet` on startup, carrying its running image) and `seed.gardener.cloud/applied-image` (persistent, maintained by the controller, recording the image the current `Seed.spec` was applied for).
+The running `gardenlet` must know the chart ref it was deployed from in order to report it.
+Today the chart ref reaches it via the `gardenlet-selfupgrade-config` `ConfigMap` (rendered by the deploying chart, read once at startup), but §2 removes that indirection.
+Its replacement reuses the deployer: `gardenletdeployer` already resolves the chart ref into `.deployment.helm.ociRepository`, so it stamps that same ref onto the `gardenlet` pod as an environment variable — the ref is never passed twice (how exactly the env var is wired is an implementation detail).
+The reported ref must reflect what the pod is *actually running* (frozen at deploy time), not be re-read from the live spec — otherwise the handshake would compare the spec against itself and never gate anything.
+On startup, instead of running `registerSeed`, the `gardenlet` sets the `seed.gardener.cloud/ready-for-update: "<current-chart-ref>"` annotation on its `Seed` (where `<current-chart-ref>` is that env var), and **waits — it does not start its controllers until that annotation is removed.**
 
-The central controller reacts to `ready-for-update` by comparing the `gardenlet`'s desired image (`Gardenlet.spec.deployment`) against the annotation's value (the running image):
+Two annotations are involved: `seed.gardener.cloud/ready-for-update` (transient, set by the `gardenlet` on startup, carrying its running chart ref) and `seed.gardener.cloud/applied-chart` (persistent, maintained by the controller, recording the chart ref the current `Seed.spec` was applied for).
 
-- **Match** → the running `gardenlet` is on the desired version: apply the pending `seedTemplate` to `Seed.spec` (if any), set `applied-image` to that image, and remove `ready-for-update`. The `gardenlet` then starts its controllers.
-- **Mismatch** → the `gardenlet` is still on the old version: just remove the `ready-for-update` annotation to allow `gardenlet` to start, but don't change `Seed.spec`. The `gardenlet` self-upgrades eventually, restarts on the new image, and re-runs the handshake.
+The central controller reacts to `ready-for-update` by comparing the desired chart ref (`Gardenlet.spec.deployment.helm.ociRepository`) against the annotation's value (the running chart ref):
 
-Because every image change restarts the `gardenlet` and thus triggers a fresh handshake, `applied-image` always tracks the running `gardenlet`'s image once a handshake has completed.
+- **Match** → the running `gardenlet` is on the desired version: apply the pending `seedTemplate` to `Seed.spec` (if any), set `applied-chart` to that ref, and remove `ready-for-update`. The `gardenlet` then starts its controllers.
+- **Mismatch** → the `gardenlet` is still on the old version: just remove the `ready-for-update` annotation to allow `gardenlet` to start, but don't change `Seed.spec`. The `gardenlet` self-upgrades eventually, restarts on the new chart, and re-runs the handshake.
 
-**Spec-only changes** (no image bump) skip the handshake: the `gardenlet` is already running and does not restart, so it never sets `ready-for-update`.
-The controller instead compares the desired image (`Gardenlet.spec.deployment`) against `applied-image`:
+Because every chart change restarts the `gardenlet` and thus triggers a fresh handshake, `applied-chart` always tracks the running `gardenlet`'s chart ref once a handshake has completed.
+
+**Spec-only changes** (no chart bump) skip the handshake: the `gardenlet` is already running and does not restart, so it never sets `ready-for-update`.
+The controller instead compares the desired chart ref (`Gardenlet.spec.deployment.helm.ociRepository`) against `applied-chart`:
 - Equal → the running `gardenlet` is already on the desired version, so the new `seedTemplate` is applied to `Seed.spec` directly; the running `gardenlet` picks it up from the `Seed` it watches.
-- Not equal → an image bump is still pending (the old `gardenlet` has not self-upgraded yet); the controller holds the spec change until the next handshake applies image and spec together.
+- Not equal → a chart bump is still pending (the old `gardenlet` has not self-upgraded yet); the controller holds the spec change until the next handshake applies chart and spec together.
 
-The protocol is idempotent: the annotation value is a function of the current state, so crashes on either side, repeated reconciles, and rapid successive updates all converge — the latest spec is applied once the gardenlet reports the desired image.
+The protocol is idempotent: the annotation value is a function of the current state, so crashes on either side, repeated reconciles, and rapid successive updates all converge — the latest spec is applied once the `gardenlet` reports the desired chart ref.
 
 ### Jitter
 
