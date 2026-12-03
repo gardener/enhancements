@@ -145,6 +145,22 @@ To prevent it from reconciling a spec written for a newer version, spec applicat
 > There is **no precedent** for a central controller authoring the `Seed` desired state — today every path (operator-deployed, self-upgrade, `ManagedSeed`) ends with the `gardenlet` self-registering its own `Seed`.
 > This is the genuinely new architectural concern in this GEP.
 
+### 4. Deletion
+
+Today, teardown is orchestrated differently per kind: for managed seeds the parent `gardenlet` deletes the `Seed`, waits for the child `gardenlet` to clean it up, then removes the child `gardenlet` and the `garden` namespace from the shoot; for unmanaged seeds it is a manual operator task (delete `Seed`, then the `gardenlet` deployment).
+Since the new model has the parent step back after the initial deployment (§2), no parent is watching at steady state to drive teardown — so deletion is unified into a single **self-deletion** flow that works for both kinds.
+
+Deleting the `Seed` is the trigger (as today).
+The in-cluster `gardenlet` drains and cleans up the `Seed` exactly as it does today, and then — this is the new part — deletes **its own** deployment and the `garden` namespace in its hosting cluster.
+This is the tail of today's `gardenletdeployer.Actuator.Delete` (`deleteGardenlet` + `deleteGardenNamespace`), relocated from the parent to the `gardenlet` itself.
+The `Gardenlet` resource needs no explicit cleanup: it carries a controlling owner reference to its `Seed` ([gardener#16441](https://github.com/gardener/gardener/pull/16441)), so it is garbage-collected automatically once the `Seed` is gone.
+
+This also removes the garden-reachability constraint that the parent/operator-driven variant would have: the `gardenlet` reaps itself from *inside* its hosting cluster, so the non-network-reachable unmanaged seed (§2) needs no special teardown path.
+
+> [!IMPORTANT]
+> Self-deletion is the classic "who turns out the last light" problem: the `gardenlet` is deleting the very deployment it runs in.
+> The delete of the deployment and `garden` namespace must be issued such that it completes without a surviving watcher to confirm it — the exact ordering (e.g. deleting the namespace last and relying on garbage collection to reap the terminating pod) is settled during design.
+
 ## Design Details
 
 ### API change
