@@ -74,6 +74,9 @@ type GardenState struct {
 	Gardener []gardencorev1beta1.GardenerResourceData `json:"gardener,omitempty"`
 	// Garden holds the garden resource state needed for restore.
 	Garden GardenStateGarden `json:"garden,omitempty"`
+	// OperatorExtensions holds the definitions needed to reinstall extension controllers.
+	// +optional
+	OperatorExtensions []GardenStateExtension `json:"operatorExtensions,omitempty"`
 	// Extensions holds the state of custom resources reconciled by extension controllers in the runtime cluster.
 	// +optional
 	Extensions []gardencorev1beta1.ExtensionResourceState `json:"extensions,omitempty"`
@@ -103,6 +106,20 @@ type GardenStateGarden struct {
     // Status is the status of the Garden resource.
     // +optional
     Status GardenStatus `json:"status,omitempty"`
+}
+
+// GardenStateExtension contains an operator Extension definition without status or lifecycle metadata.
+type GardenStateExtension struct {
+	// Name is the name of the Extension resource.
+	Name string `json:"name"`
+	// Labels are the labels of the Extension resource.
+	// +optional
+	Labels map[string]string `json:"labels,omitempty"`
+	// Annotations are the annotations of the Extension resource.
+	// +optional
+	Annotations map[string]string `json:"annotations,omitempty"`
+	// Spec contains the spec of the Extension resource.
+	Spec ExtensionSpec `json:"spec"`
 }
 ```
 
