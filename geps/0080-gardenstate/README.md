@@ -139,6 +139,13 @@ The bootstrapper performs the following steps before allowing Garden reconciliat
 Creation and status patching require separate API requests. Bootstrap must therefore be serialized across replicas, persist enough progress to resume after interruption, and prevent reconciliation until secrets and status are restored.
 Retries must not silently overwrite conflicting resources. The coordination mechanism will be validated through interruption and concurrent-startup tests.
 
+### Bootstrap Readiness
+
+Adding a pod readiness gate such as `operator.gardener.cloud/bootstrapped` could make bootstrap completion observable to deployment tooling and dependent components.
+For example, Flux configured to wait for operator readiness could use it to defer applying dependent resources until bootstrap completes.
+The operator would set the condition to `True` after bootstrap, including when no restoration is needed; normal readiness checks would still apply.
+This signals initial bootstrap completion, not completed Garden restoration.
+
 ### Restore-Aware Garden Reconciliation
 
 The reconciler retains `Restore` across failed attempts until success. Normal deployment is reused with these changes:
