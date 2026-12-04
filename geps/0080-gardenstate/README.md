@@ -116,16 +116,24 @@ A regression in the bootstrap logic could prevent normal operator startup even i
 
 ## Alternatives
 
-- Using a dedicated `CRD` for `GardenState` would be more conventional for Kubernetes.
-However, the `CRD` must be installed in the cluster first.
-Since `gardener-operator` normally installs the `CRD`, depending on it would create a circular dependency.
-The `gardener-operator` must be running to install the `CRD`, but the `GardenState` `Secret` must be present before the operator starts.
-Another option would be to install the `CRD` manually, which would create an additional manual step.
-A `Secret` can be applied to any empty cluster without prerequisites.
+### Restoration Trigger
 
-- Improving the disaster recovery guide without code changes would reduce implementation effort but does not address the root cause of manual steps that are error-prone under disaster pressure, and prose documentation drifts as the codebase evolves.
-Code-based automation can be continuously validated by tests while the prose cannot be as easily validated.
+| Approach | Administrator workflow | Tradeoff |
+| --- | --- | --- |
+| 1. Create `Garden` before state | Create a paused `Garden` using a `wait-for-state` operation, apply state, then request `restore`. | Requires several ordered actions and correct annotations; the separately supplied `Garden` may drift from the saved state. |
+| 2. Create `Garden` after state with explicit restore intent | Install the operator, apply state, then create `Garden` with a `restore` operation. | Explicit intent, but still requires a separately supplied `Garden` and correct annotation. |
+| 3. Infer restoration on `Garden` creation | Install the operator, apply state, then create `Garden`; the reconciler detects existing state and restores. | Fewer annotations, but implicit behavior and possible drift between the supplied `Garden` and saved state. |
+| 4. Annotate `GardenState` to request restoration | Install the operator, apply state, then annotate the Secret to request restoration. | Explicit intent and no startup ordering constraint, but requires an additional controller and action. |
+| 5. Restore automatically when `GardenState` appears | Install the operator, then apply state; a controller creates and restores the embedded `Garden`. | No startup ordering constraint, but introduces a continuously active restoration trigger and an additional controller. |
+| 6. Restore during operator startup | Apply state, then start the operator; bootstrap restores the embedded `Garden` when none exists. | Minimal recovery actions and no separate `Garden` manifest, but requires startup ordering and a safe, resumable bootstrap. |
 
-- The `gardener-operator` could place its separate backup for the runtime cluster besides the virtual Garden etcd backup on an object store.
-This was ruled out because it requires provider-specific object store client tooling, which would either mean deploying Gardener provider extensions first or including provider-specific client code in the `gardener-operator`.
-Resources would still need to be encrypted and the decryption key provided prior to restore, making this approach more complex without a clear benefit over the `Secret`-based solution.
+Option 6 is chosen for minimal recovery actions, a `Garden` restored from the same snapshot as its dependencies, and no continuously active restoration controller.
+It trades startup ordering and bootstrap coordination for fewer manual steps.
+Options 1 through 3 need not embed the `Garden`, but require independently supplied compatible configuration; options 4 and 5 retain the embedded `Garden` and add a controller.
+
+### State Storage and Backup
+
+- **Dedicated CRD:** Offers API/schema validation but must be installed before applying state. There is no inherent circular dependency if installation tooling supplies it. A `Secret` is preferred for sensitive data, configured Secret encryption at rest, and pre-CRD application.
+- **Documentation only:** Less implementation effort, but retains manual restoration ordering and status patching instead of testing these in code.
+- **Direct object-store backup:** Couples recovery to storage clients, credentials, and encryption handling. External backup tooling keeps these choices with landscape operators.
+- **Generic resource backup:** Can back up `GardenState`, but does not replace restoration-specific ordering, status initialization, extension recovery, and HA etcd bootstrap.
