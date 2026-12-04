@@ -122,6 +122,42 @@ type GardenStateExtension struct {
 }
 ```
 
+### Startup Bootstrap and Reconciliation Handoff
+
+Applying state and starting the operator constitute the administrator's recovery request; no additional annotation is required.
+Without state, startup continues normally. An existing `Garden` prevents a new bootstrap, but an interrupted bootstrap belonging to it must be resumed.
+The bootstrapper reads the state Secret by its well-known name.
+
+The bootstrapper performs the following steps before allowing Garden reconciliation:
+
+1. Validate the payload and establish durable bootstrap progress and ownership.
+2. Restore secrets and operator `Extension` definitions; these definitions allow runtime extension controllers to be reinstalled.
+3. Create the `Garden` from saved metadata and spec with reconciliation held back. It receives a new UID; explicitly preserve the old backup bucket name if it was derived from the original UID.
+4. Patch saved status through the status subresource, clearing conditions and setting `.status.lastOperation` to type `Restore` and state `Pending`.
+5. Record bootstrap completion and release the reconciliation gate.
+
+Creation and status patching require separate API requests. Bootstrap must therefore be serialized across replicas, persist enough progress to resume after interruption, and prevent reconciliation until secrets and status are restored.
+Retries must not silently overwrite conflicting resources. The coordination mechanism will be validated through interruption and concurrent-startup tests.
+
+### Restore-Aware Garden Reconciliation
+
+The reconciler retains `Restore` across failed attempts until success. Normal deployment is reused with these changes:
+
+1. Read `GardenState` and restore main etcd `BackupEntry` state and referenced resources, using the preserved backup bucket identity.
+2. Deploy main and events etcd with one replica; main etcd restores data from its separate backup.
+3. Use component restoration operations for DNS records and extensions at their lifecycle points before and after kube-apiserver deployment.
+4. Wait for etcd and bring up the Kubernetes and Gardener API servers with restored credentials and encryption configuration.
+5. Once etcd and both API servers are ready, scale both etcds to the desired replica count and wait for readiness.
+6. Complete reconciliation, mark success, and write a fresh `GardenState`.
+
+Single-replica bootstrap avoids independently restoring several HA members but temporarily reduces redundancy. Additional members join and synchronize during scale-up.
+
+### Validation
+
+Tests must cover payload round-trips and limits, normal startup, complete resource and status restoration, and interruption/concurrency during bootstrap.
+An end-to-end test must restore into a replacement runtime cluster from an etcd backup, verify pre-disaster data and credentials, and exercise HA scale-up and credential-rotation states.
+Provider-specific validation is required before claiming coverage.
+
 ## Drawbacks
 
 - A single `Secret` imposes a hard size limit even with compression. Large state payloads require a future storage design if they cannot fit within that limit.
