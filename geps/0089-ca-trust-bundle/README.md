@@ -84,7 +84,8 @@ spec:
       mode: Append # or Replace
 ```
 
-When unset, behaviour is unchanged.
+The `Secret` is expected in the `garden` namespace of the seed cluster. When unset, behaviour is
+unchanged.
 
 ### Nodes
 
@@ -93,18 +94,19 @@ When unset, behaviour is unchanged.
 - **Append** — the bundle is concatenated with the cluster CA and `CloudProfile.spec.caBundle`
   into the existing local CA file under `/var/lib/ca-certificates-local`, and
   `update-local-ca-certificates.sh` runs as today.
-- **Replace** — the system bundle is generated from the curated bundle (plus the cluster CA, which
-  is always required) only; the distribution's default anchors are not included. On
-  Debian-based systems this maps to `update-ca-certificates --fresh` with the distribution set
-  disabled; other OS families get an equivalent branch in the existing script.
+- **Replace** — the system bundle is generated from the curated bundle, the cluster CA (which is
+  always required), and `CloudProfile.spec.caBundle`; only the distribution's pre-installed
+  default anchors are excluded. On Debian-based systems this maps to `update-ca-certificates
+  --fresh` with the distribution set disabled; other OS families get an equivalent branch in the
+  existing script.
 
 The files are persisted under `/var`, so they survive OS in-place updates and rebuilds of `/etc`.
 
 **Bootstrap.** In *replace* mode, the trust store must be in place before the node pulls its first
 image (`gardener-node-agent`), because the pull may already depend on the curated anchors. The
 node-init script therefore fetches the bundle from a well-known `ConfigMap` in the shoot's
-`kube-public` namespace, readable with the bootstrap token, and installs it before
-`ctr images pull`. This follows the existing pattern for bootstrap-time data.
+`kube-system` namespace, readable with the bootstrap token, and installs it before
+`ctr images pull`. This follows the existing bootstrap pattern used for `registry-ca-bundle`.
 
 **Rollout.** The bundle content is part of the `OperatingSystemConfig` hash, so changes trigger a
 rolling update of worker pools, consistent with today's CA handling.
@@ -138,11 +140,15 @@ mandate either.
 
 - *Replace* mode makes the curated bundle authoritative. Operators are responsible for including
   all anchors required by the infrastructure (cloud provider endpoints, registries, OIDC issuers).
-- The cluster CA is always retained on nodes, regardless of mode.
+- The cluster CA and `CloudProfile.spec.caBundle` are always retained on nodes, regardless of
+  mode.
 
 ### Risks and Mitigations
 
-- *Incomplete bundle in replace mode breaks node bootstrap.* Mitigation: replace mode is opt-in;
+- *Incomplete bundle in replace mode breaks node bootstrap* — for rollout replacements and
+  autoscaler-added nodes alike. Missing trust anchors fail loudly and immediately (node joins
+  fail during bootstrap), and the failure is self-healing: reverting or fixing the bundle lets
+  pending node joins recover without per-node intervention. Mitigation: replace mode is opt-in;
   validation rejects empty or unparseable bundles; worker pools roll with the standard
   `maxUnavailable` semantics, so a broken bundle halts the rollout early.
 - *Bootstrap-token access to the bundle.* The bundle contains public certificates only; exposing it
@@ -157,12 +163,16 @@ mandate either.
 - API: add `mode` (`Append` | `Replace`, default `Append`) to the `SeedSettingTrustBundle` type
   proposed in gardener/gardener#16211.
 - Data flow: `Seed.spec.settings.trustBundle.secretRef` → `Secret` in the seed's `garden`
-  namespace → (a) `OperatingSystemConfig` via `rootcertificates`, (b) `ConfigMap` in shoot
-  `kube-public` for bootstrap, (c) `ClusterTrustBundle` in the shoot.
+  namespace; from there, the bundle is reconciled into
+  - (a) the `OperatingSystemConfig` via `rootcertificates` (node steady state),
+  - (b) a `ConfigMap` in the shoot's `kube-system` namespace (bootstrap),
+  - (c) a `ClusterTrustBundle` in the shoot (workloads).
 - `rootcertificates`: extend `components.Context` with the custom bundle and mode; branch in
   `update-local-ca-certificates.tpl.sh` per OS family for replace mode.
 - `nodeinit`: when the bundle is configured in replace mode, download and install it before the
-  first image pull.
+  first image pull. `nodeinit` covers the bootstrap phase only (no reconciler exists before the
+  node-agent runs); afterwards, `rootcertificates` owns the trust store as the steady-state
+  writer re-rendered from the OSC — the same split as for `RegistryCABundle` today.
 - Shoot reconciliation: create/update/delete the `ConfigMap` and `ClusterTrustBundle`; skip the
   latter for Kubernetes < 1.37.
 
