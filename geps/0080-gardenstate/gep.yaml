@@ -2,7 +2,7 @@ title: GardenState
 gep-number: 0080
 authors:
 - "@LucaBernstein"
-steering-link:
+steering-link: https://gardener.cloud/community/steering/0080-introduce-gardenstate-resource-for-garden-restoration/
 status: provisional
 creation-date: 2026-11-02
 reviewers:
